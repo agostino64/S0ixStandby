@@ -178,6 +178,8 @@ private:
 		GpuState gpuAtSleep, gpuAtWake;
 		uint32_t gpuVerdict, gpuResetResult, gpuResetUs, gpuEnginesReady;
 		uint16_t wifiPmcsrSleep, wifiPmcsrWake;
+		uint16_t sataPmcsrSleep, sataPmcsrWake;
+		uint32_t sataSstsSleep, sataSstsWake, sataDevslpSleep;
 		bool hdaValid;
 		bool solValid, solRestored;
 		uint16_t solPmBefore, solPmHalt, solPmWake;
@@ -251,6 +253,28 @@ private:
 	uint16_t wifiPmcsrSleep {0xFFFF}, wifiPmcsrWake {0xFFFF};
 	static void wifiTimerFired(OSObject *owner, IOTimerEventSource *sender);
 	bool setupWifiPM();
+
+	// SATA (Intel AHCI, PCI class 0x0106 on bus 0). AppleAHCI never enables
+	// PCI power management, so the controller stays in D0 for the whole Deep
+	// Idle halt and the PMC keeps the SATA IP powered (a SLP_S0 blocker when
+	// macOS boots from SATA). Always observed (read-only): PMCSR and, while the
+	// controller is in D0, the link of the first port with a device (PxSSTS.IPM,
+	// PxDEVSLP) at the sleep/wake actions. -s0ixsatapm (experimental) also
+	// asks IOPCIFamily for D3 at sleep, as -s0ixwifipm does for Wi-Fi.
+	bool sataPM {false};
+	IOPCIDevice *sataDev {nullptr};
+	IOMemoryMap *sataMap {nullptr};
+	volatile uint32_t *sataAbar {nullptr};
+	UInt8 sataPmCap {0};
+	int32_t sataPort {-1};
+	uint32_t sataCap2 {0};
+	uint32_t sataTries {0};
+	IOTimerEventSource *sataTimer {nullptr};
+	uint16_t sataPmcsrSleep {0xFFFF}, sataPmcsrWake {0xFFFF};
+	uint32_t sataSstsSleep {0xFFFFFFFF}, sataSstsWake {0xFFFFFFFF}, sataDevslpSleep {0xFFFFFFFF};
+	static void sataTimerFired(OSObject *owner, IOTimerEventSource *sender);
+	bool setupSataPM();
+	void sataSample(uint16_t &pmcsr, uint32_t &ssts, uint32_t *devslp);
 
 	// -s0ixhdapm: Intel cAVS/HDA (00:1f.3) clock/power gating across Deep Idle.
 	// AppleHDAController leaves PCI CGCTL (0x48) at 0x00000000 in D3hot, keeping

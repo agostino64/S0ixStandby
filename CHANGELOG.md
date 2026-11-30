@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.20 (unreleased)
+
+- New `-s0ixsatapm` (experimental, opt-in): asks IOPCIFamily to put the
+  Intel AHCI controller (PCI class 0x0106 on bus 0) into D3 for sleep, as
+  `-s0ixwifipm` does for Wi-Fi, with `_PS3` and config-space restore on
+  wake. AppleAHCI never enables PCI power management, so with macOS on a
+  SATA disk the controller stays in D0 through the halt and `SATA` remains
+  a SLP_S0 blocker (seen on a Dell Latitude 3420, TGL-U: blockers SPC,
+  SATA, CNVI at PC10 99 %). Not yet tested on hardware: it is the boot disk.
+- New read-only `SATA PCI PM` and `SATA PCI power state`, also without the
+  boot-arg: the controller's PMCSR and, while it is in D0, the link state of
+  the disk's port (`PxSSTS.IPM`: active / partial / slumber / DevSleep, and
+  `PxDEVSLP`) at the sleep and wake actions, plus whether the HBA supports
+  DevSleep (`CAP2.SDS`). `s0ix-status.sh` shows them.
+
 ## 0.5.19 (unreleased)
 
 - iGPU reset at Deep Idle wake: skipped automatically when the registry root

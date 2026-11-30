@@ -31,6 +31,10 @@
 //              -s0ixwifipm let IOPCIFamily put the Wi-Fi PCI function in D3 for
 //                          sleep (enablePCIPowerManagement), with _PS3 and config
 //                          restore on wake (experimental)
+//              -s0ixsatapm the same for the Intel AHCI (SATA) controller: D3 for
+//                          sleep through IOPCIFamily (experimental). Without it
+//                          the controller is only observed: PMCSR and port link
+//                          state (PxSSTS.IPM, PxDEVSLP) at sleep and wake
 //              -s0ixhdapm  restore Intel cAVS/HDA (00:1f.3) PCI CGCTL (0x48)
 //                          clock-gating bits (0x00FB09FF) and PGCTL (0x44) across
 //                          Deep Idle, restoring saved values on wake (s0ixhdacg=N
@@ -351,6 +355,7 @@ bool S0ixStandby::start(IOService *provider)
 	gpuReset = !bootArg("-s0ixnogpureset");
 	gpuResetForced = bootArg("-s0ixgpureset");
 	wifiPM = bootArg("-s0ixwifipm");
+	sataPM = bootArg("-s0ixsatapm");
 	hdaCgMask = bootArg("-s0ixhdapm") ? 0x00FB09FFu : 0u;
 	ishPM = bootArg("-s0ixishpm");
 	solPM = !bootArg("-s0ixnosold3");   // on by default since 0.5.15
@@ -454,6 +459,15 @@ bool S0ixStandby::start(IOService *provider)
 		setProperty("Wi-Fi PCI PM", "pending (set up 30 s after boot)");
 	}
 
+	if (workLoop) {
+		// AppleAHCI attaches early, but its ports settle later: 30 s after boot.
+		sataTimer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::sataTimerFired);
+		if (sataTimer && workLoop->addEventSource(sataTimer) != kIOReturnSuccess)
+			OSSafeReleaseNULL(sataTimer);
+		if (sataTimer) sataTimer->setTimeoutMS(30000);
+		setProperty("SATA PCI PM", sataPM ? "pending (set up 30 s after boot)" : "observe only (boot-arg -s0ixsatapm)");
+	}
+
 	if (acNoRtc) {
 		if (setupRtcBlock() && workLoop) {
 			acTimer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::acTimerFired);
@@ -539,6 +553,10 @@ void S0ixStandby::stop(IOService *provider)
 		wifiTimer->cancelTimeout();
 		if (workLoop) workLoop->removeEventSource(wifiTimer);
 	}
+	if (sataTimer) {
+		sataTimer->cancelTimeout();
+		if (workLoop) workLoop->removeEventSource(sataTimer);
+	}
 	if (acTimer) {
 		acTimer->cancelTimeout();
 		if (workLoop) workLoop->removeEventSource(acTimer);
@@ -562,6 +580,10 @@ void S0ixStandby::free()
 	OSSafeReleaseNULL(gpuTimer);
 	OSSafeReleaseNULL(wifiTimer);
 	OSSafeReleaseNULL(wifiDev);
+	OSSafeReleaseNULL(sataTimer);
+	sataAbar = nullptr;
+	OSSafeReleaseNULL(sataMap);
+	OSSafeReleaseNULL(sataDev);
 	OSSafeReleaseNULL(hdaDev);
 	OSSafeReleaseNULL(solDev);
 	ishReg = nullptr;
@@ -1037,6 +1059,105 @@ bool S0ixStandby::setupWifiPM()
 	wifiDev = found;
 	wifiPmCap = pm;
 	return true;
+}
+
+void S0ixStandby::sataTimerFired(OSObject *owner, IOTimerEventSource *)
+{
+	if (S0ixStandby *self = OSDynamicCast(S0ixStandby, owner))
+		if (!self->setupSataPM() && ++self->sataTries < 6 && self->sataTimer)
+			self->sataTimer->setTimeoutMS(10000);
+}
+
+static const char *sataIpmName(uint32_t ssts)
+{
+	if (ssts == 0xFFFFFFFFu) return "not read";
+	switch ((ssts >> 8) & 0xF) {
+		case 0: return "no device";
+		case 1: return "active";
+		case 2: return "partial";
+		case 6: return "slumber";
+		case 8: return "DevSleep";
+		default: return "unknown";
+	}
+}
+
+// Intel AHCI = PCI class 0x0106 (SATA, AHCI) on bus 0, vendor 0x8086, driver attached.
+bool S0ixStandby::setupSataPM()
+{
+	OSDictionary *match = serviceMatching("IOPCIDevice");
+	if (!match) return false;
+	OSIterator *it = getMatchingServices(match);
+	match->release();
+	if (!it) return false;
+	IOPCIDevice *found = nullptr;
+	while (OSObject *o = it->getNextObject()) {
+		IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, o);
+		if (!dev || dev->getBusNumber() != 0 || (dev->configRead32(kIOPCIConfigVendorID) & 0xFFFF) != 0x8086 ||
+		    (dev->configRead32(kIOPCIConfigClassCode) >> 16) != 0x0106 || !dev->getClient())
+			continue;
+		found = dev;
+		found->retain();
+		break;
+	}
+	it->release();
+	if (!found) { setProperty("SATA PCI PM", "no Intel AHCI controller with a driver yet"); return false; }
+
+	UInt8 pm = 0;
+	found->findPCICapability(kIOPCIPowerManagementCapability, &pm);
+	// ABAR (BAR5): CAP2 and the first implemented port with a device (PxSSTS.DET = 3).
+	if (IOMemoryMap *m = found->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5, kIOMapInhibitCache)) {
+		if (m->getLength() >= 0x180) {
+			sataMap = m;
+			sataAbar = reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress());
+			sataCap2 = sataAbar[0x24 / 4];
+			uint32_t pi = sataAbar[0x0C / 4];
+			for (int32_t i = 0; i < 32 && (uint64_t)(0x100 + i * 0x80 + 0x80) <= m->getLength(); i++) {
+				if (!(pi & (1u << i))) continue;
+				if ((sataAbar[(0x100 + i * 0x80 + 0x28) / 4] & 0xF) == 3) { sataPort = i; break; }
+			}
+		} else {
+			m->release();
+		}
+	}
+
+	char buf[192];
+	uint32_t id = found->configRead32(kIOPCIConfigVendorID);
+	int n = snprintf(buf, sizeof(buf), "%02x:%02x.%x %04x:%04x: ",
+	                 found->getBusNumber(), found->getDeviceNumber(), found->getFunctionNumber(),
+	                 id & 0xFFFF, id >> 16);
+	size_t len = n > 0 ? (size_t)n : 0;
+	if (sataPM) {
+		IOReturn ret = found->enablePCIPowerManagement(kPCIPMCSPowerStateD3);
+		snAdd(len, sizeof(buf), snprintf(buf + len, sizeof(buf) - len, "D3 for sleep %s (0x%x)",
+		                                 ret == kIOReturnSuccess ? "enabled" : "refused", ret));
+	} else {
+		snAdd(len, sizeof(buf), snprintf(buf + len, sizeof(buf) - len, "observe only (boot-arg -s0ixsatapm)"));
+	}
+	if (sataPort >= 0)
+		snAdd(len, sizeof(buf), snprintf(buf + len, sizeof(buf) - len, "; port %d, DevSleep %s by the HBA",
+		                                 sataPort, (sataCap2 & (1u << 3)) ? "supported" : "not supported"));
+	else
+		snAdd(len, sizeof(buf), snprintf(buf + len, sizeof(buf) - len, "; no port with a device"));
+	setProperty("SATA PCI PM", buf);
+	LOG("SATA %s", buf);
+	sataDev = found;
+	sataPmCap = pm;
+	return true;
+}
+
+// PMCSR, and while the controller is in D0 the link of the observed port.
+// Never touches the ports' registers in D3 (they read as all ones there).
+void S0ixStandby::sataSample(uint16_t &pmcsr, uint32_t &ssts, uint32_t *devslp)
+{
+	pmcsr = 0xFFFF;
+	ssts = 0xFFFFFFFFu;
+	if (devslp) *devslp = 0xFFFFFFFFu;
+	if (!sataDev) return;
+	if (sataPmCap) pmcsr = sataDev->configRead16(sataPmCap + 4);
+	if (!sataAbar || sataPort < 0 || (sataPmCap && (pmcsr & 3) != 0)) return;
+	volatile uint32_t *port = sataAbar + (0x100 + sataPort * 0x80) / 4;
+	ssts = port[0x28 / 4];
+	if (devslp) *devslp = port[0x44 / 4];
 }
 
 // PMCSR is at capability + 4; bits 1:0 = power state (0 = D0, 3 = D3hot).
@@ -2181,6 +2302,7 @@ void S0ixStandby::onSleep()
 	}
 	// Drivers (and IOPCIFamily's D3 transition) are done by now.
 	wifiPmcsrSleep = wifiDev ? wifiDev->configRead16(wifiPmCap + 4) : 0xFFFF;
+	sataSample(sataPmcsrSleep, sataSstsSleep, &sataDevslpSleep);
 	if (lastSleepType == kSleepTypeDeepIdle) hdaSleep();
 	if (lastSleepType == kSleepTypeDeepIdle) ishSleep(); else ishSleepValid = false;
 	if (lastSleepType == kSleepTypeDeepIdle) solSleep();
@@ -2262,6 +2384,7 @@ void S0ixStandby::onWake()
 		gpuWake();
 	}
 	wifiPmcsrWake = wifiDev ? wifiDev->configRead16(wifiPmCap + 4) : 0xFFFF;
+	sataSample(sataPmcsrWake, sataSstsWake, nullptr);
 	counterAtWake = 0;
 	readCounter(counterAtWake);
 	timeAtWake = mach_absolute_time();
@@ -2288,6 +2411,8 @@ void S0ixStandby::onWake()
 	snap.gpuVerdict = gpuVerdict; snap.gpuResetResult = gpuResetResult;
 	snap.gpuResetUs = gpuResetUs; snap.gpuEnginesReady = gpuEnginesReady;
 	snap.wifiPmcsrSleep = wifiPmcsrSleep; snap.wifiPmcsrWake = wifiPmcsrWake;
+	snap.sataPmcsrSleep = sataPmcsrSleep; snap.sataPmcsrWake = sataPmcsrWake;
+	snap.sataSstsSleep = sataSstsSleep; snap.sataSstsWake = sataSstsWake; snap.sataDevslpSleep = sataDevslpSleep;
 	snap.hdaValid = hdaSleepValid;
 	snap.solValid = solSleepValid; snap.solPmBefore = solPmBefore;
 	snap.solPmHalt = solPmHalt; snap.solPmWake = solPmWake; snap.solRestored = solRestored;
@@ -2464,6 +2589,15 @@ void S0ixStandby::publish()
 		snprintf(w, sizeof(w), "at sleep action D%u (0x%04x), at wake action D%u (0x%04x)",
 		         snap.wifiPmcsrSleep & 3, snap.wifiPmcsrSleep, snap.wifiPmcsrWake & 3, snap.wifiPmcsrWake);
 		setProperty("Wi-Fi PCI power state", w);
+	}
+	if (sataDev) {
+		char sa[224];
+		snprintf(sa, sizeof(sa), "at sleep action D%u (0x%04x), link %s (PxSSTS 0x%x, PxDEVSLP 0x%x); "
+		         "at wake action D%u (0x%04x), link %s (PxSSTS 0x%x)",
+		         snap.sataPmcsrSleep & 3, snap.sataPmcsrSleep, sataIpmName(snap.sataSstsSleep),
+		         snap.sataSstsSleep, snap.sataDevslpSleep,
+		         snap.sataPmcsrWake & 3, snap.sataPmcsrWake, sataIpmName(snap.sataSstsWake), snap.sataSstsWake);
+		setProperty("SATA PCI power state", sa);
 	}
 
 	if (snap.pmcHaltValid) {
