@@ -89,6 +89,42 @@ jobs:
           name: S0ixStandby-${{ matrix.config }}
           path: build/*.zip
 
+  diw:
+    name: DeepIdleInputWake (${{ matrix.config }})
+    runs-on: macos-15
+    strategy:
+      matrix:
+        config: [Release, Debug]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: MacKernelSDK and Lilu
+        run: |
+          git clone --depth 1 https://github.com/acidanthera/MacKernelSDK
+          git clone --depth 1 https://github.com/acidanthera/Lilu
+
+      - name: Build
+        run: make -C DeepIdleInputWake ${{ matrix.config == 'Debug' && 'DEBUG=1' || '' }} dist
+
+      - name: Check binary
+        run: |
+          KEXT=DeepIdleInputWake/build/${{ matrix.config }}/DeepIdleInputWake.kext
+          BIN=$KEXT/Contents/MacOS/DeepIdleInputWake
+          file "$BIN"
+          otool -hv "$BIN" | grep -q KEXTBUNDLE
+          plutil -lint "$KEXT/Contents/Info.plist"
+          nm "$BIN" | grep -q ' _kmod_info$'
+          # Userspace or DriverKit imports mean the wrong C++ ABI for a kernel plugin.
+          if nm -u "$BIN" | grep -E 'chkstk_darwin|___memcpy_chk|___memmove_chk|DispatchE5IORPC|___cxa_atexit'; then
+            echo "::error::binary imports symbols the kernel does not export"; exit 1
+          fi
+          echo "Imported symbols: $(nm -u "$BIN" | wc -l | tr -d ' ')"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeepIdleInputWake-${{ matrix.config }}
+          path: DeepIdleInputWake/build/*-${{ matrix.config }}.zip
+
   tools:
     name: macOS tools
     runs-on: macos-15
@@ -110,7 +146,7 @@ jobs:
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [checks, kext, tools]
+    needs: [checks, kext, diw, tools]
     runs-on: ubuntu-latest
     permissions:
       contents: write

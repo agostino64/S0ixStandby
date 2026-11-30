@@ -2,6 +2,10 @@
 
 ## 0.6.3 (unreleased)
 
+- Add the optional DeepIdleInputWake Lilu plugin for waking from Deep Idle
+  with an internal PS/2 keyboard or VoodooI2C HID trackpad. The plugin
+  detects the input interrupt lines at runtime and publishes diagnostics
+  in IORegistry. GitHub Actions builds it as a separate artifact.
 - New `-s0ixl12` (opt-in): PCI-PM L1.2 on root-port links whose endpoint is
   in D3hot at the Deep Idle sleep action, with Linux's `aspm_calc_l12_info()`
   values; restored at wake. macOS never programs L1 PM Substates, which held
