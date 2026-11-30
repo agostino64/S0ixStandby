@@ -43,9 +43,8 @@ jobs:
           path: build/acpi/*.aml
 
   kext:
-    if: github.ref_name != 'deep-idle-input-wake-build'
     name: Kext (${{ matrix.config }})
-    runs-on: macos-15
+    runs-on: macos-15-intel
     strategy:
       matrix:
         config: [Release, Debug]
@@ -127,9 +126,8 @@ jobs:
           path: DeepIdleInputWake/build/*-${{ matrix.config }}.zip
 
   tools:
-    if: github.ref_name != 'deep-idle-input-wake-build'
     name: macOS tools
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v5
       - name: Build tools/pmtel.c
