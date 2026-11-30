@@ -14,6 +14,18 @@
   the disk's port (`PxSSTS.IPM`: active / partial / slumber / DevSleep, and
   `PxDEVSLP`) at the sleep and wake actions, plus whether the HBA supports
   DevSleep (`CAP2.SDS`). `s0ix-status.sh` shows them.
+- New companion kext `DeepIdleInputWake.kext` (optional Lilu plugin, own
+  `DeepIdleInputWake/` directory and CI job): the internal PS/2 keyboard and
+  an I2C-HID trackpad wake Deep Idle. AppleACPIPlatform masks every IOAPIC
+  line except the SCI for the halt, and VoodooPS2 / VoodooI2CHID switch their
+  interrupts off before it; routes on `sleepPlatform` and `picSleepWake`
+  re-enable the keyboard in the 8042, unmask the trackpad's pin through
+  VoodooGPIO and reopen both lines with AppleAPIC's `HandleSleepWake`, then
+  mask the pin again before the lines are restored at wake. Device, pin and
+  lines are detected (`diwtpdev`, `diwtppin`, `diwtpirq`, `diwkbdirq`
+  override). Based on rodgod-rr's Dell G15 5530 code (WhateverXe #80).
+  Dell Latitude 3420 (TGL-U, ELAN trackpad on GPP_B3): key, trackpad, lid and
+  power-button wakes from Deep Idle on battery.
 
 ## 0.5.19 (unreleased)
 

@@ -47,6 +47,7 @@ a sleep/wake sequence diagram.
 | `acpi/SSDT-LIDWAKE` | Experimental, per machine: gives the lid device a `_PRW` on the EC's GPE so opening the lid wakes from Deep Idle. **Not for the HP 840 G8** (lid/EC dark wakes lead to the `GFX0()` hang, on AC and battery); for machines whose graphics driver survives dark-wake re-sleeps |
 | `acpi/SSDT-BATFULL` | Optional, per machine: reports the battery as full when the EC stops charging just short of full on AC, which otherwise makes macOS dark-wake every ~5 min ([BATTERY-FULL](docs/BATTERY-FULL.md)). Needs a `_BST` → `XBST` rename (`tools/find-bst.py`) |
 | `S0ixStandby.kext` | Plain IOKit (no Lilu). Matches `PNP0D80`; calls the LPS0 `_DSM` (Intel / Microsoft / AMD) display-off + entry before the CPUs halt and exit + display-on after wake; resets an Intel Gen11/12 iGPU at wake if it kept its state; measures every sleep (SLP_S0 counter from ACPI LPIT, C-state MSRs, PCH power gating) |
+| `DeepIdleInputWake.kext` | Optional Lilu plugin ([DeepIdleInputWake/](DeepIdleInputWake/README.md)): lets the internal PS/2 keyboard (VoodooPS2) and an I2C-HID trackpad (VoodooI2C) wake Deep Idle. macOS masks every IOAPIC line but the SCI for the halt; it re-enables the keyboard in the 8042, unmasks the trackpad's GPIO pin through VoodooGPIO and reopens their lines. Pin and lines are detected (boot-args to override). Based on rodgod-rr's Dell G15 code ([WhateverXe #80](https://github.com/b00t0x/WhateverXe/issues/80)) |
 
 ## Install (USB-stick EFI first)
 
