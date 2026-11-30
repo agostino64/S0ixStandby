@@ -3,7 +3,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, deep-idle-input-wake-build]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
