@@ -165,10 +165,18 @@ bool firstIrq(IOService *dev, uint32_t *irq) {
 	if (!property) return false;
 	auto specs = OSDynamicCast(OSArray, property);
 	auto spec = specs ? OSDynamicCast(OSData, specs->getObject(0)) : nullptr;
-	bool found = spec && spec->getLength() >= sizeof(uint16_t);
-	if (found) {
-		if (spec->getLength() >= sizeof(uint32_t)) *irq = *static_cast<const uint32_t *>(spec->getBytesNoCopy());
-		else *irq = *static_cast<const uint16_t *>(spec->getBytesNoCopy());
+	bool found = false;
+	if (spec) {
+		// OSData does not require its backing bytes to be aligned for an integer load.
+		if (const void *bytes = spec->getBytesNoCopy(0, sizeof(*irq))) {
+			memcpy(irq, bytes, sizeof(*irq));
+			found = true;
+		} else if (const void *bytes16 = spec->getBytesNoCopy(0, sizeof(uint16_t))) {
+			uint16_t line;
+			memcpy(&line, bytes16, sizeof(line));
+			*irq = line;
+			found = true;
+		}
 	}
 	property->release();
 	return found;
