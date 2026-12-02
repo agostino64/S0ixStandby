@@ -2,6 +2,8 @@
 
 Optional companion kext (a Lilu plugin) that lets the internal **PS/2 keyboard**
 (VoodooPS2) and an **I2C-HID trackpad** (VoodooI2C) wake macOS from Deep Idle.
+Trackpad wake requires a working GPIO or APIC interrupt. A trackpad running in
+[polling mode](#trackpads-in-polling-mode) cannot wake the system from Deep Idle.
 S0ixStandby.kext itself stays plain IOKit; this kext is only needed for
 keyboard/trackpad wake.
 
@@ -40,6 +42,27 @@ registered. If anything does not match, that part stays off.
 Based on `kern_g15_kbdwake.cpp` by rodgod-rr
 ([WhateverXe #80](https://github.com/b00t0x/WhateverXe/issues/80)), written for a
 Dell G15 5530 with its trackpad pad hard-coded.
+
+## Trackpads in polling mode
+
+VoodooI2CHID uses a software timer to read I2C input reports in polling mode.
+It disables that timer when the device enters its sleep state and re-enables
+it after the system resumes. Touches can be read while the system is awake.
+During Deep Idle, a touch cannot run the polling timer or deliver an interrupt
+through the driver's polling path. [VoodooI2CHID driver source](https://github.com/VoodooI2C/VoodooI2CHID/blob/master/VoodooI2CHID/VoodooI2CHIDDevice.cpp)
+
+DeepIdleInputWake arms an existing hardware interrupt. In GPIO mode it unmasks
+the registered VoodooGPIO pin and reopens the GPIO controller's IOAPIC line.
+In APIC mode it reopens the trackpad's IOAPIC line directly. Either path lets an
+interrupt reach the processor while it is idle. Boot arguments such as
+`diwtppin` and `diwtpirq` only select an existing pin or line and cannot
+turn a polling device into an interrupt-driven device.
+
+Automatic detection looks for `GPIO` or `APIC` in the device's
+`Interrupt Mode` property. If your device supports interrupts, check whether
+`-vi2c-force-polling` or a `force-polling` property forces polling.
+Keyboard wake is configured separately.
+[VoodooI2C polling mode documentation](https://github.com/VoodooI2C/VoodooI2C/blob/master/Documentation/Polling%20Mode.md)
 
 ## Build and install
 
@@ -84,6 +107,11 @@ ioreg -l -w0 -d1 | grep -E '"DeepIdleInputWake[A-Za-z]*" = '
   `TpState` 1 = ready (TpState 2 off, 3 no device, 4 several candidates → `diwtpdev`,
   5 polling mode, 6 no VoodooGPIO, 7 line not found → `diwtpirq`; KbdState 2 off,
   3 no VoodooPS2, 4 bad line); `*Reopen`, `TpEnableRet`, `TpDisableRet` 0 = success.
+
+A polling trackpad may report `TpState = 3` because automatic detection only
+considers GPIO and APIC devices. If `diwtpdev=NAME` explicitly selects a device
+in polling mode, it can report `TpState = 5` instead. Check the device's
+`Interrupt Mode` in IORegistry to confirm its mode.
 
 A keyboard wake shows in `pmset -g log` as `DarkWake to FullWake from Deep Idle
 … due to UserActivity Assertion`. When testing, make sure nothing denies system
