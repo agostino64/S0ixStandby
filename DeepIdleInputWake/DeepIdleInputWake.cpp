@@ -335,26 +335,20 @@ uint32_t resolveTrackpad() {
 	bool haveIrq = lilu_get_boot_args("diwtpirq", &irqArg, sizeof(irqArg));
 
 	IOService *dev = findTrackpadDevice(&why);
-	if (!dev && !havePin) return why;
+	if (!dev) return why;
 
 	uint32_t mode = TpModeNone, pin = 0, irq = 0;
-	if (havePin) {
+	auto interruptMode = OSDynamicCast(OSString, dev->getProperty("Interrupt Mode"));
+	auto gpioPin = OSDynamicCast(OSNumber, dev->getProperty("gpioPin"));
+	if (interruptMode && interruptMode->isEqualTo("GPIO") && (havePin || gpioPin)) {
 		mode = TpModeGpio;
-		pin = pinArg;
-		put(DTpPinSource, 1);
+		pin = havePin ? pinArg : gpioPin->unsigned32BitValue();
+		put(DTpPinSource, havePin ? 1 : 2);
+	} else if (interruptMode && interruptMode->isEqualTo("APIC")) {
+		mode = TpModeApic;
 	} else {
-		auto m = OSDynamicCast(OSString, dev->getProperty("Interrupt Mode"));
-		auto n = OSDynamicCast(OSNumber, dev->getProperty("gpioPin"));
-		if (m && m->isEqualTo("GPIO") && n) {
-			mode = TpModeGpio;
-			pin = n->unsigned32BitValue();
-			put(DTpPinSource, 2);
-		} else if (m && m->isEqualTo("APIC")) {
-			mode = TpModeApic;
-		} else {
-			dev->release();
-			return TpPolling;
-		}
+		dev->release();
+		return TpPolling;
 	}
 	put(DTpMode, mode);
 
