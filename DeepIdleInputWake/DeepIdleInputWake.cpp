@@ -114,6 +114,7 @@ enum TpState : uint32_t {
 };
 
 enum TpMode : uint32_t { TpModeNone = 0, TpModeGpio = 1, TpModeApic = 2 };
+enum class TrackpadArmState { Idle, Armed, CleanupPending };
 
 // ---------------------------------------------------------------- state
 
@@ -135,7 +136,8 @@ const OSSymbol *handleSleepWake {nullptr};
 bool kbdChecked {false}, kbdReady {false}, kbdArmed {false};
 uint32_t kbdIrq {0};
 
-bool tpChecked {false}, tpReady {false}, tpArmed {false};
+bool tpChecked {false}, tpReady {false};
+TrackpadArmState tpArmState {TrackpadArmState::Idle};
 uint32_t tpMode {TpModeNone}, tpPin {0}, tpIrq {0};
 IOService *tpGpio {nullptr};
 
@@ -403,22 +405,28 @@ void checkTrackpad() {
 }
 
 void trackpadArm() {
-	if (!tpReady || tpArmed) return;
+	if (!tpReady || tpArmState != TrackpadArmState::Idle) return;
 	if (tpMode == TpModeGpio) {
 		// VoodooGPIO only enables a pin that a driver registered, and knows its platform's registers.
 		IOReturn r = tpGpio->enableInterrupt(static_cast<int>(tpPin));
 		put(DTpEnableRet, static_cast<uint32_t>(r));
 		if (r != kIOReturnSuccess) return;
 	}
-	tpArmed = true;
+	tpArmState = TrackpadArmState::Armed;
 	bump(DTpArmCount);
 }
 
 void trackpadDisarm() {
-	if (!tpArmed) return;
-	tpArmed = false;
-	if (tpMode == TpModeGpio)
-		put(DTpDisableRet, static_cast<uint32_t>(tpGpio->disableInterrupt(static_cast<int>(tpPin))));
+	if (tpArmState == TrackpadArmState::Idle) return;
+	if (tpMode == TpModeGpio) {
+		IOReturn result = tpGpio->disableInterrupt(static_cast<int>(tpPin));
+		put(DTpDisableRet, static_cast<uint32_t>(result));
+		if (result != kIOReturnSuccess) {
+			tpArmState = TrackpadArmState::CleanupPending;
+			return;
+		}
+	}
+	tpArmState = TrackpadArmState::Idle;
 }
 
 // ---------------------------------------------------------------- routes
@@ -431,11 +439,12 @@ IOReturn wrapSleepPlatform(void *pe) {
 			checkKeyboard();
 			checkTrackpad();
 			kbdArmed = kbdReady && keyboardOn();
+			if (tpArmState == TrackpadArmState::CleanupPending) trackpadDisarm();
 			trackpadArm();
 		}
 	}
 	IOReturn ret = orgSleepPlatform(pe);
-	trackpadDisarm();                  // no-op after a normal wake; covers an aborted sleep
+	trackpadDisarm();                  // Covers aborted sleep and retries failed GPIO cleanup.
 	kbdArmed = false;
 	return ret;
 }
@@ -449,7 +458,7 @@ void wrapPicSleepWake(void *pe, uint32_t mode) {
 	if (mode < 32 && diag[DPicModes]) diag[DPicModes]->setValue(diag[DPicModes]->unsigned64BitValue() | (1ULL << mode));
 	if (mode == 1 && apic && handleSleepWake) {
 		if (kbdArmed) put(DKbdIrqReopen, static_cast<uint32_t>(reopenLine(kbdIrq)));
-		if (tpArmed) put(DTpIrqReopen, static_cast<uint32_t>(reopenLine(tpIrq)));
+		if (tpArmState == TrackpadArmState::Armed) put(DTpIrqReopen, static_cast<uint32_t>(reopenLine(tpIrq)));
 	} else if (mode == 0) {
 		bump(DWakes);
 	}
