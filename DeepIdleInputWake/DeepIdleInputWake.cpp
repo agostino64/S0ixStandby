@@ -161,13 +161,17 @@ IOService *firstService(OSDictionary *m) {
 // First line of an ACPI device's IOInterruptSpecifiers.
 bool firstIrq(IOService *dev, uint32_t *irq) {
 	if (!dev) return false;
-	auto specs = OSDynamicCast(OSArray, dev->getProperty("IOInterruptSpecifiers"));
+	OSObject *property = dev->copyProperty("IOInterruptSpecifiers");
+	if (!property) return false;
+	auto specs = OSDynamicCast(OSArray, property);
 	auto spec = specs ? OSDynamicCast(OSData, specs->getObject(0)) : nullptr;
-	if (!spec) return false;
-	if (spec->getLength() >= sizeof(uint32_t)) *irq = *static_cast<const uint32_t *>(spec->getBytesNoCopy());
-	else if (spec->getLength() >= sizeof(uint16_t)) *irq = *static_cast<const uint16_t *>(spec->getBytesNoCopy());
-	else return false;
-	return true;
+	bool found = spec && spec->getLength() >= sizeof(uint16_t);
+	if (found) {
+		if (spec->getLength() >= sizeof(uint32_t)) *irq = *static_cast<const uint32_t *>(spec->getBytesNoCopy());
+		else *irq = *static_cast<const uint16_t *>(spec->getBytesNoCopy());
+	}
+	property->release();
+	return found;
 }
 
 // Interrupt line of the ACPI device with this name (the I2C device of a trackpad in APIC mode).
@@ -294,6 +298,17 @@ bool keyboardOn() {
 
 // ---------------------------------------------------------------- trackpad (VoodooI2C)
 
+TpMode readTrackpadMode(IOService *dev) {
+	OSObject *property = dev->copyProperty("Interrupt Mode");
+	if (!property) return TpModeNone;
+	auto mode = OSDynamicCast(OSString, property);
+	TpMode result = TpModeNone;
+	if (mode && mode->isEqualTo("GPIO")) result = TpModeGpio;
+	else if (mode && mode->isEqualTo("APIC")) result = TpModeApic;
+	property->release();
+	return result;
+}
+
 // Picks the VoodooI2C device: diwtpdev=NAME, else a usual trackpad name, else the only device
 // that has an interrupt. Returns it retained, or nullptr with *why set.
 IOService *findTrackpadDevice(uint32_t *why) {
@@ -311,8 +326,7 @@ IOService *findTrackpadDevice(uint32_t *why) {
 					if (name && !strncmp(name, want, sizeof(want))) { chosen = s; break; }
 					continue;
 				}
-				auto mode = OSDynamicCast(OSString, s->getProperty("Interrupt Mode"));
-				if (!mode || !(mode->isEqualTo("GPIO") || mode->isEqualTo("APIC"))) continue;
+				if (readTrackpadMode(s) == TpModeNone) continue;
 				candidates++;
 				if (!first) first = s;
 				if (!preferred && name)
@@ -339,18 +353,22 @@ uint32_t resolveTrackpad() {
 	IOService *dev = findTrackpadDevice(&why);
 	if (!dev) return why;
 
-	uint32_t mode = TpModeNone, pin = 0, irq = 0;
-	auto interruptMode = OSDynamicCast(OSString, dev->getProperty("Interrupt Mode"));
-	auto gpioPin = OSDynamicCast(OSNumber, dev->getProperty("gpioPin"));
-	if (interruptMode && interruptMode->isEqualTo("GPIO") && (havePin || gpioPin)) {
-		mode = TpModeGpio;
-		pin = havePin ? pinArg : gpioPin->unsigned32BitValue();
-		put(DTpPinSource, havePin ? 1 : 2);
-	} else if (interruptMode && interruptMode->isEqualTo("APIC")) {
-		mode = TpModeApic;
-	} else {
+	TpMode mode = readTrackpadMode(dev);
+	uint32_t pin = 0, irq = 0;
+	if (mode == TpModeGpio && !havePin) {
+		OSObject *property = dev->copyProperty("gpioPin");
+		auto gpioPin = OSDynamicCast(OSNumber, property);
+		if (gpioPin) pin = gpioPin->unsigned32BitValue();
+		else mode = TpModeNone;
+		if (property) property->release();
+	}
+	if (mode == TpModeNone) {
 		dev->release();
 		return TpPolling;
+	}
+	if (mode == TpModeGpio) {
+		if (havePin) pin = pinArg;
+		put(DTpPinSource, havePin ? 1 : 2);
 	}
 	put(DTpMode, mode);
 
