@@ -89,7 +89,7 @@ needed when detection works.
 | `-diwnotp` | no trackpad wake |
 | `diwkbdirq=N` | keyboard IOAPIC line (default: the PS/2 ACPI device, else ISA IRQ 1) |
 | `diwtpdev=NAME` | VoodooI2C device of the trackpad (e.g. `TPD0`) |
-| `diwtppin=N` | trackpad GPIO pin in VoodooGPIO numbering (= `gpioPin` in ioreg; GPP_B3 on Tiger Lake-LP is 3) |
+| `diwtppin=N` | pin override for a trackpad already in GPIO mode, using VoodooGPIO numbering (`gpioPin` in IORegistry) |
 | `diwtpirq=N` | trackpad line: the GPIO controller's (or the device's in APIC mode) |
 | `-diwdbg` | debug log |
 | `-diwbeta` | allow macOS newer than Tahoe |
