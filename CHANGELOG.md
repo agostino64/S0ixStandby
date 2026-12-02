@@ -10,19 +10,24 @@
 - DeepIdleInputWake README: second tested machine, HP EliteBook 840 G8
   (keyboard wake works, no stray wakes, S0i3.0 unaffected; trackpad in
   VoodooI2C polling mode can't wake).
-- DeepIdleInputWake: one keystroke wakes fully. macOS woke dark from
-  a keyboard wake (no `Wake Type` from the platform) and VoodooPS2 discards
-  the waking scancode at wake, so a second key was needed. At
+- DeepIdleInputWake: one keystroke or trackpad click wakes fully. macOS
+  woke dark from a keyboard or trackpad wake (no `Wake Type` from the
+  platform), and the waking key or click never reached HID as user activity
+  (VoodooPS2 discards the scancode at wake), so a second one was needed. At
   `picSleepWake(0)` the 8042 byte is classified (make code or `E0`/`E1`
-  prefix only); an `IOPlatformWakeAction` then publishes the root domain's
+  prefix only) and the trackpad's IOAPIC redirection entry is read (level
+  entry with Remote IRR set = raised during the halt; IOAPIC from the MADT);
+  an `IOPlatformWakeAction` then publishes the root domain's
   `Wake Type = User` before XNU picks DarkWake/FullWake, if the sleep was
   Deep Idle and ACPI `_LID` says the lid is open. RTC, maintenance, network,
   lid and power-button wakes are unchanged; nothing runs before or during
-  the halt. New diagnostics (`WakeActions`, `KbdWakeByte`, `KbdUserWakes`,
+  the halt. Only clicks wake the trackpad (I2C-HID SLEEP power state). New
+  diagnostics (`WakeActions`, `KbdWakeByte`, `KbdUserWakes`, `TpLineMap`,
+  `TpLineAtWake`, `TpRteAtWake`, `TpUserWakes`, `UserWakeSource`,
   `UserWakeResult`, `UserWakePublished`, `LidAtWake`, `WakeActionEarly`),
-  boot-args `-diwnofullwake` (previous behavior) and `-diwnolid`. A second
-  IOKit personality (`DeepIdleInputWakeAction`, on IOResources) receives the
-  wake action; the kext now links IOACPIFamily.
+  boot-args `-diwnofullwake` (previous behavior), `-diwnotpfullwake` and
+  `-diwnolid`. A second IOKit personality (`DeepIdleInputWakeAction`, on
+  IOResources) receives the wake action; the kext now links IOACPIFamily.
 
 ## 0.6.6 (2026-12-01)
 
