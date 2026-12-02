@@ -210,7 +210,16 @@ bool waitIn() {                    // input buffer empty: the controller accepts
 }
 
 bool readOut(uint8_t *v) {         // a byte is waiting in the output buffer
-	for (int i = 0; i < 2000; i++) { if (inb(0x64) & 1) { *v = inb(0x60); return true; } IODelay(10); }
+	for (int i = 0; i < 2000; i++) {
+		uint8_t status = inb(0x64);
+		if (status == 0xFF) return false;
+		if (status & 1) {
+			uint8_t value = inb(0x60);
+			// AUX, receive-timeout and parity-error bytes aren't keyboard replies.
+			if (!(status & 0xE0)) { *v = value; return true; }
+		}
+		IODelay(10);
+	}
 	return false;
 }
 
@@ -249,33 +258,35 @@ void checkKeyboard() {
 }
 
 bool keyboardOn() {
+	auto fail = [](uint32_t error) {
+		put(DKbdErrors, error);
+		return false;
+	};
 	uint8_t st = inb(0x64);
 	put(DKbdStatus, st);
-	if (st == 0xFF) { put(DKbdErrors, 0x80); return false; }   // no 8042
-	uint32_t err = 0;
+	put(DKbdAck, 0);
+	if (st == 0xFF) return fail(0x80);                           // no 8042
 	uint8_t cb = 0, ack = 0;
 	flush();
-	if (!waitIn()) err |= 1;
+	if (!waitIn()) return fail(1);
 	outb(0x64, 0xAE);                                            // enable the keyboard interface
-	if (!waitIn()) err |= 2;
+	if (!waitIn()) return fail(2);
 	outb(0x64, 0x20);                                            // read the command byte
-	if (!readOut(&cb)) {
-		put(DKbdErrors, err | 4);
-		return false;                                            // never write a guessed command byte
-	}
+	if (!readOut(&cb)) return fail(4);                            // never write a guessed command byte
 	put(DKbdCmdBefore, cb);
 	uint8_t ncb = static_cast<uint8_t>((cb | 0x01) & ~0x10);     // keyboard IRQ on, keyboard clock on
-	if (!waitIn()) err |= 8;
+	if (!waitIn()) return fail(8);
 	outb(0x64, 0x60);
-	if (!waitIn()) err |= 16;
+	if (!waitIn()) return fail(16);
 	outb(0x60, ncb);
 	put(DKbdCmdAfter, ncb);
-	if (!waitIn()) err |= 32;
+	if (!waitIn()) return fail(32);
 	outb(0x60, 0xF4);                                            // keyboard: enable scanning
-	if (!readOut(&ack)) err |= 64;
+	if (!readOut(&ack)) return fail(64);
 	put(DKbdAck, ack);
+	if (ack != 0xFA) return fail(64);
 	flush();
-	put(DKbdErrors, err);
+	put(DKbdErrors, 0);
 	return true;
 }
 
