@@ -10,6 +10,19 @@
 - DeepIdleInputWake README: second tested machine, HP EliteBook 840 G8
   (keyboard wake works, no stray wakes, S0i3.0 unaffected; trackpad in
   VoodooI2C polling mode can't wake).
+- DeepIdleInputWake: one keystroke wakes fully. macOS woke dark from
+  a keyboard wake (no `Wake Type` from the platform) and VoodooPS2 discards
+  the waking scancode at wake, so a second key was needed. At
+  `picSleepWake(0)` the 8042 byte is classified (make code or `E0`/`E1`
+  prefix only); an `IOPlatformWakeAction` then publishes the root domain's
+  `Wake Type = User` before XNU picks DarkWake/FullWake, if the sleep was
+  Deep Idle and ACPI `_LID` says the lid is open. RTC, maintenance, network,
+  lid and power-button wakes are unchanged; nothing runs before or during
+  the halt. New diagnostics (`WakeActions`, `KbdWakeByte`, `KbdUserWakes`,
+  `UserWakeResult`, `UserWakePublished`, `LidAtWake`, `WakeActionEarly`),
+  boot-args `-diwnofullwake` (previous behavior) and `-diwnolid`. A second
+  IOKit personality (`DeepIdleInputWakeAction`, on IOResources) receives the
+  wake action; the kext now links IOACPIFamily.
 
 ## 0.6.6 (2026-12-01)
 

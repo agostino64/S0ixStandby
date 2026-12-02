@@ -22,9 +22,32 @@
 //  registered), no reads of private AppleAPIC fields, no allocation on the sleep/wake path, the
 //  pin is also masked when sleepPlatform returns (aborted sleep), and onKextLoad cannot panic.
 //
+//  One keystroke = full wake. On x86, IOPMrootDomain::powerChangeDone(SLEEP_STATE) picks DarkWake or
+//  FullWake right after sleepKernel() returns, from the "Wake Type" the platform driver published
+//  ("User" -> darkWakeExit -> FullWake, xnu-12377 IOPMrootDomain.cpp). An IRQ 1 / GPIO wake publishes
+//  none, so macOS wakes dark, and the keystroke that could promote it is usually lost: VoodooPS2
+//  flushes the 8042 and resets its ring buffer at wake (resetController, initKeyboard), and a tickle
+//  that arrives before that evaluation is dropped when darkWakeExit still holds the previous full
+//  wake's value (only counted as activity after an idle/software sleep, not a lid-close one). The
+//  next key then promotes the dark wake normally. So:
+//   - picSleepWake(0) (interrupts still off, IRQ 1 not serviced yet): if the 8042 holds a keyboard
+//     byte, read it; a make code or E0/E1 prefix is a keystroke. Nothing else counts (ACK, BAT,
+//     resend, errors, break codes, aux data), so RTC, maintenance, network or lid wakes are untouched.
+//   - IOPlatformWakeAction (IOCPUSleepKernel -> IOPlatformActionsPostResume: same PM thread, after
+//     sleepPlatform returned, before powerChangeDone reads "Wake Type"; scheduler and interrupts on):
+//     for a keystroke wake from Deep Idle with the lid open (ACPI _LID of the PNP0C0D device) and no
+//     Wake Type already set by the platform, publish Wake Type "User", as a Mac's platform driver does.
+//     No synthetic HID event, no polling, nothing changes before or during the halt.
+//   The trackpad is not reported this way: VoodooGPIO offers no way to read whether its pin fired
+//   (disableInterrupt clears the status), and the I2C-HID device keeps its interrupt asserted until
+//   VoodooI2CHID reads the pending report at wake, so its event normally reaches HID and promotes the
+//   dark wake through the native activity path.
+//
 //  Boot-args (all optional):
 //    -diwoff         disable the kext          -diwnokbd   no keyboard wake
 //    -diwnotp        no trackpad wake          -diwdbg     debug log      -diwbeta  newer macOS
+//    -diwnofullwake  keyboard wakes stay dark wakes (previous behavior: the 8042 byte is left alone)
+//    -diwnolid       don't check _LID before reporting a keyboard wake as a user wake
 //    diwkbdirq=N     keyboard IOAPIC line      (default: PS/2 ACPI device, else ISA IRQ 1)
 //    diwtpdev=NAME   VoodooI2C device to use   (default: TPD0/TPAD/TPL0... or the only one)
 //    diwtppin=N      trackpad GPIO pin, VoodooGPIO numbering = ioreg "gpioPin"
@@ -41,6 +64,8 @@
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
@@ -78,6 +103,14 @@ enum Diag : uint32_t {
 	DTpDisableRet,    // VoodooGPIO disableInterrupt(pin) at wake, 0 = success
 	DTpIrqReopen,     // HandleSleepWake(2, line) result, 0 = success
 	DTpArmCount,      // sleeps with the trackpad armed
+	DWakeAction,      // 1 = IOPlatformWakeAction requested (keyboard wake on, -diwnofullwake not set)
+	DWakeActions,     // IOPlatformWakeAction calls (one per wake once XNU installed the action)
+	DWakeActionEarly, // wake actions that ran before picSleepWake(0) restored the lines (should stay 0)
+	DKbdWakeByte,     // what the 8042 held at picSleepWake(0), see KbdByte (the scancode itself is not kept)
+	DKbdUserWakes,    // wakes identified as a keystroke (make code or E0/E1 prefix)
+	DUserWakeResult,  // decision for the last keystroke wake, see UserWake
+	DUserWakePublished, // wakes reported to IOPMrootDomain as Wake Type "User"
+	DLidAtWake,       // lid at the last keystroke wake, see LidAtWake
 	DCount
 };
 
@@ -86,7 +119,9 @@ const char *diagNames[DCount] {
 	"KbdState", "KbdIrq", "KbdIrqSource", "KbdStatus", "KbdCmdBefore", "KbdCmdAfter", "KbdAck", "KbdErrors",
 	"KbdIrqReopen", "KbdStatusAtWake",
 	"TpState", "TpMode", "TpPin", "TpPinSource", "TpIrq", "TpIrqSource", "TpEnableRet", "TpDisableRet",
-	"TpIrqReopen", "TpArmCount"
+	"TpIrqReopen", "TpArmCount",
+	"WakeAction", "WakeActions", "WakeActionEarly", "KbdWakeByte", "KbdUserWakes", "UserWakeResult",
+	"UserWakePublished", "LidAtWake"
 };
 
 OSNumber *diag[DCount] {};
@@ -115,6 +150,37 @@ enum TpState : uint32_t {
 
 enum TpMode : uint32_t { TpModeNone = 0, TpModeGpio = 1, TpModeApic = 2 };
 
+enum KbdByte : uint32_t {
+	KbdByteNone    = 0,  // 8042 output buffer empty
+	KbdByteMake    = 1,  // make code: a key went down -> keystroke
+	KbdBytePrefix  = 2,  // 0xE0 / 0xE1 prefix of an extended key -> keystroke
+	KbdByteBreak   = 3,  // break code (key released), not a keystroke
+	KbdByteReply   = 4,  // keyboard/controller reply: ACK 0xFA, resend 0xFE, BAT 0xAA/0xFC/0xFD, echo 0xEE
+	KbdByteError   = 5,  // 0x00 / 0xFF: error or overrun
+	KbdByteAux     = 6,  // byte from the aux (PS/2 mouse) port: left for VoodooPS2
+	KbdByteNotRead = 7,  // -diwnofullwake (or no wake action): byte left for VoodooPS2
+};
+
+enum UserWake : uint32_t {
+	UwNone         = 0,  // no keystroke wake yet
+	UwPublished    = 1,  // Wake Type "User" published: IOPMrootDomain goes straight to FullWake
+	UwAlreadyUser  = 2,  // the platform had already published a user wake
+	UwPlatformType = 3,  // the platform published another wake type: left as is
+	UwLidClosed    = 4,  // _LID: lid closed -> left as a dark wake (a closed Mac ignores its keyboard)
+	UwLidUnknown   = 5,  // _LID could not be evaluated -> left as a dark wake (see -diwnolid)
+	UwNotDeepIdle  = 6,  // IOPMSystemSleepType was not Deep Idle (7)
+	UwNoRootDomain = 7,
+};
+
+enum LidAtWake : uint32_t {
+	LidNotChecked = 0,
+	LidOpen       = 1,
+	LidClosed     = 2,
+	LidNoDevice   = 3,   // no ACPI PNP0C0D device: no lid, reported as a user wake
+	LidError      = 4,   // _LID failed
+	LidCheckOff   = 5,   // -diwnolid
+};
+
 // ---------------------------------------------------------------- state
 
 const char *acpiPath[] {"/System/Library/Extensions/AppleACPIPlatform.kext/Contents/MacOS/AppleACPIPlatform"};
@@ -138,6 +204,28 @@ uint32_t kbdIrq {0};
 bool tpChecked {false}, tpReady {false}, tpArmed {false};
 uint32_t tpMode {TpModeNone}, tpPin {0}, tpIrq {0};
 IOService *tpGpio {nullptr};
+
+// Keystroke wake -> user wake. kbdUserWake is written in picSleepWake(0) and read by the wake action:
+// both run on the PM thread (IOCPUSleepKernel -> haltCPU -> sleepPlatform, then
+// IOPlatformActionsPostResume), one after the other, so no lock is needed.
+bool fullWake {true}, lidCheck {true};
+bool wakeActionReady {false};      // the service asked XNU for the wake action
+bool kbdUserWake {false};
+uint32_t sleepSeq {0}, picSleepSeq {0}, picWakeSeq {0};
+bool lidChecked {false};
+IOACPIPlatformDevice *lidDev {nullptr};
+const OSSymbol *wakeTypeKey {nullptr};
+OSString *wakeTypeUser {nullptr};
+
+// Wake queue order: XNU runs higher IOPlatformWakeAction numbers first (IOPlatformActions.cpp stores
+// them negated), so this runs after S0ixStandby (0x8000), i.e. after its LPS0 _DSM exit woke the EC.
+constexpr uint32_t WakeActionPriority = 0x100;
+// IOPMrootDomain.cpp: #define kIOPMRootDomainWakeTypeUser "User" (no public header). On x86,
+// powerChangeDone(SLEEP_STATE) turns it into darkWakeExit = true, fullWakeReason = LocalUser.
+constexpr const char *WakeTypeUser = "User";
+// IOPMPrivate.h: kIOPMSystemSleepTypeKey, kIOPMSleepTypeDeepIdle (not in MacKernelSDK).
+constexpr const char *SleepTypeKey = "IOPMSystemSleepType";
+constexpr uint32_t SleepTypeDeepIdle = 7;
 
 constexpr uint32_t MaxIrq = 240;   // IOAPIC lines; real platforms have 24..120
 
@@ -277,6 +365,26 @@ bool keyboardOn() {
 	flush();
 	put(DKbdErrors, err);
 	return true;
+}
+
+uint32_t classifyKbdByte(uint8_t b) {
+	if (b == 0xE0 || b == 0xE1) return KbdBytePrefix;
+	if (b == 0x00 || b == 0xFF) return KbdByteError;
+	if (b == 0xFA || b == 0xFE || b == 0xAA || b == 0xEE || b == 0xFC || b == 0xFD) return KbdByteReply;
+	return (b & 0x80) ? KbdByteBreak : KbdByteMake;
+}
+
+// picSleepWake(0): interrupts off, IRQ 1 not serviced yet, so a keyboard byte still in the 8042 ended the
+// halt or arrived during it. It is read here only to classify it: VoodooPS2 discards it at wake anyway
+// (resetController -> flushDataPort, initKeyboard resets its ring buffer), and like on a Mac the key that
+// wakes the machine is not typed. Port I/O and plain stores only.
+uint32_t readWakeByte(uint8_t status) {
+	if (!(status & 0x01)) return KbdByteNone;
+	if (status & 0x20) return KbdByteAux;
+	if (!fullWake || !wakeActionReady) return KbdByteNotRead;
+	uint32_t cls = classifyKbdByte(inb(0x60));
+	if (cls == KbdByteMake || cls == KbdBytePrefix) kbdUserWake = true;
+	return cls;
 }
 
 // ---------------------------------------------------------------- trackpad (VoodooI2C)
@@ -420,6 +528,8 @@ void trackpadDisarm() {
 
 IOReturn wrapSleepPlatform(void *pe) {
 	bump(DSleeps);
+	sleepSeq++;
+	kbdUserWake = false;
 	if (routed) {
 		findApic();
 		if (apic && handleSleepWake) {
@@ -437,8 +547,15 @@ IOReturn wrapSleepPlatform(void *pe) {
 
 void wrapPicSleepWake(void *pe, uint32_t mode) {
 	if (mode == 0) {
-		if (kbdArmed) put(DKbdStatusAtWake, inb(0x64));
+		picWakeSeq = sleepSeq;
+		if (kbdArmed) {
+			uint8_t st = inb(0x64);
+			put(DKbdStatusAtWake, st);
+			put(DKbdWakeByte, readWakeByte(st));
+		}
 		trackpadDisarm();              // before AppleAPIC reopens the lines with the driver asleep
+	} else if (mode == 1) {
+		picSleepSeq = sleepSeq;
 	}
 	orgPicSleepWake(pe, mode);
 	if (mode < 32 && diag[DPicModes]) diag[DPicModes]->setValue(diag[DPicModes]->unsigned64BitValue() | (1ULL << mode));
@@ -448,6 +565,77 @@ void wrapPicSleepWake(void *pe, uint32_t mode) {
 	} else if (mode == 0) {
 		bump(DWakes);
 	}
+}
+
+// ---------------------------------------------------------------- keystroke wake -> user wake
+
+// The ACPI lid (PNP0C0D) as AppleACPIPlatform publishes it. Looked up at the first keystroke wake,
+// from the wake action (thread context), and kept.
+void findLid() {
+	if (lidChecked) return;
+	lidChecked = true;
+	if (OSDictionary *m = IOService::nameMatching("PNP0C0D")) {
+		if (OSIterator *it = IOService::getMatchingServices(m)) {
+			while (OSObject *o = it->getNextObject())
+				if ((lidDev = OSDynamicCast(IOACPIPlatformDevice, o))) { lidDev->retain(); break; }
+			it->release();
+		}
+		m->release();
+	}
+}
+
+// The lid as the firmware sees it now. IOPMrootDomain's clamshell state is not used: it still says
+// "closed" when the lid was opened during the halt and its notification is not processed yet.
+uint32_t lidAtWake() {
+	if (!lidCheck) return LidCheckOff;
+	findLid();
+	if (!lidDev) return LidNoDevice;
+	UInt32 v = 0;
+	if (lidDev->evaluateInteger("_LID", &v) != kIOReturnSuccess) return LidError;
+	return v ? LidOpen : LidClosed;
+}
+
+uint32_t reportUserWake() {
+	IOPMrootDomain *root = IOService::getPMRootDomain();
+	if (!root || !wakeTypeKey || !wakeTypeUser) return UwNoRootDomain;
+
+	OSObject *obj = root->copyProperty(SleepTypeKey);
+	auto type = OSDynamicCast(OSNumber, obj);
+	bool deepIdle = type && type->unsigned32BitValue() == SleepTypeDeepIdle;
+	OSSafeReleaseNULL(obj);
+	if (!deepIdle) return UwNotDeepIdle;
+
+	uint32_t lid = lidAtWake();
+	put(DLidAtWake, lid);
+	if (lid == LidClosed) return UwLidClosed;
+	if (lid == LidError) return UwLidUnknown;
+
+	// Same rule as IOPMrootDomain for its own wake types: never replace one the platform published.
+	obj = root->copyProperty(kIOPMRootDomainWakeTypeKey);   // IOPMrootDomain overrides only the const char * one
+	auto cur = OSDynamicCast(OSString, obj);
+	uint32_t ret;
+	if (cur && cur->getLength()) {
+		ret = cur->isEqualTo(wakeTypeUser) ? UwAlreadyUser : UwPlatformType;
+	} else {
+		root->setProperty(wakeTypeKey, wakeTypeUser);
+		bump(DUserWakePublished);
+		ret = UwPublished;
+	}
+	OSSafeReleaseNULL(obj);
+	return ret;
+}
+
+// IOPlatformWakeAction. Every wake: one comparison unless the 8042 held a keystroke.
+void onPlatformWake() {
+	bump(DWakeActions);
+	if (picSleepSeq == sleepSeq && picWakeSeq != sleepSeq) bump(DWakeActionEarly);
+	bool user = kbdUserWake;
+	kbdUserWake = false;
+	if (!user) return;
+	bump(DKbdUserWakes);
+	uint32_t ret = reportUserWake();
+	put(DUserWakeResult, ret);
+	DBGLOG("diw", "keystroke wake: result %u, lid %u", ret, diag[DLidAtWake] ? diag[DLidAtWake]->unsigned32BitValue() : 0);
 }
 
 void processKext(void *, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
@@ -465,7 +653,7 @@ void processKext(void *, KernelPatcher &patcher, size_t index, mach_vm_address_t
 }
 
 void publishDiagnostics() {
-	auto dict = OSDictionary::withCapacity(DCount + 4);
+	auto dict = OSDictionary::withCapacity(DCount + 6);
 	if (!dict) return;
 	for (uint32_t i = 0; i < DCount; i++) {
 		diag[i] = OSNumber::withNumber(0ULL, 64);
@@ -474,6 +662,8 @@ void publishDiagnostics() {
 	if (auto s = OSString::withCString(xStringify(MODULE_VERSION))) { dict->setObject("Version", s); s->release(); }
 	if (auto s = OSString::withCString(kbdWake ? "on" : "off (-diwnokbd)")) { dict->setObject("KeyboardWake", s); s->release(); }
 	if (auto s = OSString::withCString(tpWake ? "on" : "off (-diwnotp)")) { dict->setObject("TrackpadWake", s); s->release(); }
+	if (auto s = OSString::withCString(fullWake ? "on" : "off (-diwnofullwake)")) { dict->setObject("KeyboardFullWake", s); s->release(); }
+	if (auto s = OSString::withCString(lidCheck ? "on" : "off (-diwnolid)")) { dict->setObject("LidCheck", s); s->release(); }
 	IORegistryEntry::getRegistryRoot()->setProperty("DeepIdleInputWake", dict);
 	dict->release();                   // the registry and diag[] keep the objects
 }
@@ -481,6 +671,10 @@ void publishDiagnostics() {
 void pluginStart() {
 	kbdWake = !checkKernelArgument("-diwnokbd");
 	tpWake = !checkKernelArgument("-diwnotp");
+	fullWake = !checkKernelArgument("-diwnofullwake");
+	lidCheck = !checkKernelArgument("-diwnolid");
+	wakeTypeKey = OSSymbol::withCStringNoCopy(kIOPMRootDomainWakeTypeKey);
+	wakeTypeUser = OSString::withCStringNoCopy(WakeTypeUser);
 	publishDiagnostics();
 	// Not onKextLoadForce: if Lilu refuses, log it and stay inactive instead of panicking at boot.
 	auto err = lilu.onKextLoad(&acpiPlatform, 1, processKext, nullptr);
@@ -508,6 +702,45 @@ PluginConfiguration ADDPR(config) {
 	KernelVersion::Tahoe,
 	pluginStart
 };
+
+// IOService of the "DeepIdleInputWakeAction" personality (IOResources), next to Lilu's own service
+// (plugin_start.cpp), which has no way to receive platform actions. Only instantiated when Lilu
+// started the plugin and a keystroke wake can be reported.
+class EXPORT DeepIdleInputWakeAction : public IOService {
+	OSDeclareDefaultStructors(DeepIdleInputWakeAction)
+public:
+	IOService *probe(IOService *provider, SInt32 *score) override;
+	bool start(IOService *provider) override;
+	using IOService::callPlatformFunction;
+	IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+	                              void *param1, void *param2, void *param3, void *param4) override;
+};
+
+OSDefineMetaClassAndStructors(DeepIdleInputWakeAction, IOService)
+
+IOService *DeepIdleInputWakeAction::probe(IOService *provider, SInt32 *score) {
+	if (!ADDPR(startSuccess) || !kbdWake || !fullWake) return nullptr;
+	return IOService::probe(provider, score);
+}
+
+bool DeepIdleInputWakeAction::start(IOService *provider) {
+	if (!IOService::start(provider)) return false;
+	// XNU installs the action once start() returns true (IOService::startCandidate ->
+	// IOInstallServiceSleepPlatformActions).
+	setProperty("IOPlatformWakeAction", static_cast<unsigned long long>(WakeActionPriority), 32);
+	wakeActionReady = true;
+	put(DWakeAction, 1);
+	return true;
+}
+
+IOReturn DeepIdleInputWakeAction::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+                                                       void *param1, void *param2, void *param3, void *param4) {
+	if (functionName && functionName->isEqualTo("IOPlatformWakeAction")) {
+		onPlatformWake();
+		return kIOReturnSuccess;
+	}
+	return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+}
 
 // Kext lifecycle as Xcode generates it: libkmod's _start/_stop forward to _realmain/_antimain.
 #ifndef KEXT_BUNDLE_ID
